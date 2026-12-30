@@ -52,6 +52,18 @@ class ReferenceTests(unittest.TestCase):
         vb = bytearray(256); vb[:4] = b"AVB0"
         struct.pack_into(">IIQQI", vb, 4, 1, 0, 0, 0, 0)
         self.assertEqual(parse_vbmeta(bytes(vb)).algorithm_type, 0)
+        # Property descriptor: key, NUL, value, NUL, zero padding; descriptor offset 0.
+        key, value = b"com.android.build.boot.os_version", b"14"
+        prop = struct.pack(">QQ", len(key), len(value)) + key + b"\0" + value + b"\0"
+        while len(prop) % 8: prop += b"\0"
+        desc = struct.pack(">QQ", 0, len(prop)) + prop
+        meta = bytearray(256 + len(desc)); meta[:4] = b"AVB0"
+        struct.pack_into(">IIQQI", meta, 4, 1, 0, 0, 0, 0)
+        struct.pack_into(">Q", meta, 20, len(desc))       # auxiliary_data_block_size
+        struct.pack_into(">QQ", meta, 96, 0, len(desc))   # descriptors_offset/size
+        meta[256:] = desc
+        parsed = parse_vbmeta(bytes(meta))
+        self.assertEqual(parsed.descriptors[0].data["value"], "14")
 
     def test_firehose_response_and_sahara(self):
         response = parse_response('<response value="ACK" rawmode="true"><log>ok</log></response>')

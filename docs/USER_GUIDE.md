@@ -2,7 +2,7 @@
 
 ## Before you start
 
-MOGEOSH v0.0.1 is for local artifact inspection, validation, planning, and simulation. The Rust CLI is read-only with respect to devices; it is not a flasher and does not convert or restore a phone. Use only artifacts you are authorized to access. Do not share device-unique data or proprietary firmware.
+MOGEOSH v0.0.2 is for local artifact inspection, validation, planning, backup-manifest verification, sparse-layer merging, and simulation. The Rust CLI is read-only with respect to devices; it is not a flasher and does not convert or restore a phone. Use only artifacts you are authorized to access. Do not share device-unique data or proprietary firmware.
 
 ## Build
 
@@ -24,6 +24,11 @@ Run `mogeosh --help` for exact syntax/options.
 - `mogeosh gpt <FILE> [--sector-size 4096] [--base-lba 0] [--json]` — parses and validates a GPT image supplied as a local file.
 - `mogeosh vbmeta <FILE> [--image <IMAGE>] [--partition <NAME>] [--json]` — inspects vbmeta and optionally checks a partition-image hash. Do not interpret this as full signature/trust-chain verification.
 - `mogeosh plan <FILE> [--json]` — validates a recovery-plan JSON; it never writes to a device. A valid plan is not authorization or a safety guarantee.
+- `mogeosh sparse-info <FILE> [--json]` — validates and prints an Android sparse header without expanding the file.
+- `mogeosh sparse-merge --out <RAW> <LAYER>... [--json]` — streams ordered sparse layers into one raw image; DONT_CARE preserves earlier bytes (the OPPO/OnePlus super layering rule). This is a file operation only and does not write a phone.
+- `mogeosh manifest-create <DIR> <OUT> [--json]` — creates a deterministic SHA-256 manifest for a backup directory (files sorted by path; manifest itself excluded).
+- `mogeosh manifest-verify <DIR> <MANIFEST> [--json]` — checks a directory against a manifest and reports missing/mismatched/extra files.
+- `mogeosh android [--json]` — read-only build/security-patch/storage diagnostics through a single connected adb device; serial numbers are not printed.
 - `mogeosh simulate [--scenario <NAME>] [--json]` — runs an in-memory scenario (default: `happy`). No hardware is changed.
 - `mogeosh gui [--port 8765]` — serves a local read-only dashboard at `127.0.0.1`.
 

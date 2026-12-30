@@ -159,31 +159,79 @@ fn main() {
     std::process::exit(code);
 }
 
-fn tool_status(tool: &str, args: &[&str]) -> (bool, usize, String) {
-    match Command::new(tool).args(args).output() {
+#[derive(Debug, Default, Clone)]
+struct AdbSummary {
+    available: bool,
+    total: usize,
+    ready: usize,
+    states: std::collections::BTreeMap<String, usize>,
+    error: String,
+}
+
+fn adb_summary() -> AdbSummary {
+    let mut summary = AdbSummary::default();
+    match Command::new("adb").args(["devices"]).output() {
         Ok(out) => {
+            summary.available = true;
+            if !out.status.success() {
+                summary.error = format!("adb exited with {}", out.status);
+                return summary;
+            }
             let text = String::from_utf8_lossy(&out.stdout);
-            let count = text
+            for line in text.lines().skip(1) {
+                let mut parts = line.split('\t');
+                let _serial = parts.next().unwrap_or("");
+                let state = match parts.next() {
+                    Some(s) => s.split_whitespace().next().unwrap_or("").to_string(),
+                    None => continue,
+                };
+                if state.is_empty() {
+                    continue;
+                }
+                summary.total += 1;
+                if state == "device" {
+                    summary.ready += 1;
+                }
+                *summary.states.entry(state).or_insert(0) += 1;
+            }
+        }
+        Err(e) => summary.error = e.to_string(),
+    }
+    summary
+}
+
+fn fastboot_summary() -> (bool, usize, String) {
+    match Command::new("fastboot").arg("devices").output() {
+        Ok(out) => {
+            if !out.status.success() {
+                return (true, 0, format!("fastboot exited with {}", out.status));
+            }
+            let count = String::from_utf8_lossy(&out.stdout)
                 .lines()
-                .skip(1)
                 .filter(|l| !l.trim().is_empty())
                 .count();
-            (out.status.success(), count, String::new())
+            (true, count, String::new())
         }
         Err(e) => (false, 0, e.to_string()),
     }
 }
 
 fn cmd_doctor(as_json: bool) -> i32 {
-    let (adb_ok, adb_count, adb_err) = tool_status("adb", &["devices"]);
-    let (fb_ok, fb_count, fb_err) = tool_status("fastboot", &["devices"]);
+    let adb = adb_summary();
+    let (fb_available, fb_count, fb_error) = fastboot_summary();
     let edl_hint = "EDL: provider-specific 9008 driver required; no raw serial numbers are printed";
     let obj = json!({
         "version": VERSION,
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "adb": {"available": adb_ok, "device_count": adb_count, "error": adb_err},
-        "fastboot": {"available": fb_ok, "device_count": fb_count, "error": fb_err},
+        "adb": {
+            "available": adb.available,
+            "device_count": adb.total,
+            "ready_count": adb.ready,
+            "states": adb.states,
+            "error": adb.error
+        },
+        "fastboot": {"available": fb_available, "device_count": fb_count, "error": fb_error},
         "edl": edl_hint,
         "safety": "read-only by default"
     });
@@ -197,13 +245,15 @@ fn cmd_doctor(as_json: bool) -> i32 {
             std::env::consts::ARCH
         );
         println!(
-            "adb: {} (devices: {})",
-            if adb_ok { "found" } else { "not found" },
-            adb_count
+            "adb: {} (total: {}, ready: {}, states: {:?})",
+            if adb.available { "found" } else { "not found" },
+            adb.total,
+            adb.ready,
+            adb.states
         );
         println!(
             "fastboot: {} (devices: {})",
-            if fb_ok { "found" } else { "not found" },
+            if fb_available { "found" } else { "not found" },
             fb_count
         );
         println!("{edl_hint}");
@@ -286,6 +336,10 @@ fn cmd_vbmeta(
                     }
                 }
             }
+            let exit = match &check {
+                Some(c) if !c.match_ => 1,
+                _ => 0,
+            };
             let out =
                 json!({"header": v.header, "descriptors": v.descriptors, "hash_check": check});
             if as_json {
@@ -322,12 +376,11 @@ fn cmd_vbmeta(
                         }
                     }
                 }
-                if let Some(c) = check {
+                if let Some(c) = &check {
                     println!("hash check {}: {} ({})", c.partition, c.match_, c.reason);
-                    return if c.match_ { 0 } else { 1 };
                 }
             }
-            0
+            exit
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -430,11 +483,11 @@ fn handle_http(mut stream: TcpStream) -> std::io::Result<()> {
         .and_then(|l| l.split_whitespace().nth(1))
         .unwrap_or("/");
     let (status, content_type, body) = if path == "/api/status" {
-        let (adb_ok, adb_count, _) = tool_status("adb", &["devices"]);
-        let (fb_ok, fb_count, _) = tool_status("fastboot", &["devices"]);
+        let adb = adb_summary();
+        let (fb_ok, fb_count, _) = fastboot_summary();
         let body = serde_json::to_string(&json!({
             "version": VERSION,
-            "adb": {"available": adb_ok, "device_count": adb_count},
+            "adb": {"available": adb.available, "device_count": adb.total, "ready_count": adb.ready},
             "fastboot": {"available": fb_ok, "device_count": fb_count},
             "read_only": true
         }))
@@ -568,41 +621,64 @@ fn cmd_manifest_verify(dir: &Path, manifest: &PathBuf, as_json: bool) -> i32 {
     }
 }
 
+fn adb_shell_checked(args: &[&str]) -> Result<String, String> {
+    let output = Command::new("adb")
+        .arg("shell")
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "adb shell {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 fn cmd_android(as_json: bool) -> i32 {
-    let (_, count, _) = tool_status("adb", &["devices"]);
-    if count == 0 {
-        eprintln!("error: no adb device is connected (read-only diagnostics requires one device)");
+    let adb = adb_summary();
+    if !adb.available {
+        eprintln!("error: adb is not available: {}", adb.error);
         return 2;
     }
-    let prop = |name: &str| -> String {
-        Command::new("adb")
-            .args(["shell", "getprop", name])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
+    if adb.ready != 1 {
+        eprintln!(
+            "error: exactly one ready adb device is required (ready={}, total={}, states={:?})",
+            adb.ready, adb.total, adb.states
+        );
+        return 2;
+    }
+    let props = [
+        ("display_id", "ro.build.display.id"),
+        ("model", "ro.product.model"),
+        ("product", "ro.product.name"),
+        ("security_patch", "ro.build.version.security_patch"),
+        ("boot_completed", "sys.boot_completed"),
+        ("bootloader_locked", "ro.boot.flash.locked"),
+        ("verified_boot_state", "ro.boot.verifiedbootstate"),
+    ];
+    let mut build = serde_json::Map::new();
+    for (key, prop) in props {
+        match adb_shell_checked(&["getprop", prop]) {
+            Ok(v) => {
+                build.insert(key.to_string(), serde_json::Value::String(v));
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        }
+    }
+    let df = match adb_shell_checked(&["df", "-h", "/data"]) {
+        Ok(v) => v.lines().last().unwrap_or("").trim().to_string(),
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
     };
-    let props = json!({
-        "display_id": prop("ro.build.display.id"),
-        "model": prop("ro.product.model"),
-        "product": prop("ro.product.name"),
-        "security_patch": prop("ro.build.version.security_patch"),
-        "boot_completed": prop("sys.boot_completed"),
-        "bootloader_locked": prop("ro.boot.flash.locked"),
-        "verified_boot_state": prop("ro.boot.verifiedbootstate"),
-    });
-    let df = Command::new("adb")
-        .args(["shell", "df", "-h", "/data"])
-        .output()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .last()
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        })
-        .unwrap_or_default();
-    let out = json!({"read_only": true, "build": props, "data_usage": df});
+    let out = json!({"read_only": true, "build": build, "data_usage": df});
     if as_json {
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     } else {
@@ -621,7 +697,7 @@ fn cmd_android(as_json: bool) -> i32 {
             out["build"]["boot_completed"].as_str().unwrap_or("?"),
             out["build"]["verified_boot_state"].as_str().unwrap_or("?")
         );
-        println!("data: {}", df);
+        println!("data: {df}");
     }
     0
 }

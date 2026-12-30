@@ -26,7 +26,7 @@ PATTERNS = [
     ("windows-user-path", re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s]+")),
     ("posix-user-path", re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s]+")),
     ("personal-lab-name", re.compile(r"OnePlus9R-Diagnostics", re.I)),
-    ("phone-serial-field", re.compile(r"QUSB_BULK_CID|serialno\s*[:=]\s*[0-9A-Fa-f]{6,}")),
+    ("phone-serial-field", re.compile(r"(?i)\b(?:qusb_bulk_cid|serialno|serial_number|imei[12]?|meid)\b\s*[:=]\s*[A-Za-z0-9._-]{6,}")),
     ("prodkey-literal", re.compile(r"PRODKEY\s*=\s*['\"][0-9A-Fa-f]{12,}")),
 ]
 MAX_BYTES = 2 * 1024 * 1024
@@ -39,6 +39,20 @@ def tracked_files() -> list[Path]:
         return [ROOT / p for p in out.decode("utf-8").split("\0") if p]
     except Exception:
         return [p for p in ROOT.rglob("*") if p.is_file() and ".git" not in p.parts and "target" not in p.parts]
+
+
+def luhn_valid(value: str) -> bool:
+    if len(value) != 15 or not value.isdigit():
+        return False
+    total = 0
+    for index, ch in enumerate(reversed(value)):
+        digit = int(ch)
+        if index % 2 == 1:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        total += digit
+    return total % 10 == 0
 
 
 def main() -> int:
@@ -69,6 +83,9 @@ def main() -> int:
         for label, rx in PATTERNS:
             if rx.search(text):
                 problems.append((rel, label))
+        for match in re.finditer(r"(?<!\d)\d{15}(?!\d)", text):
+            if luhn_valid(match.group(0)):
+                problems.append((rel, "luhn-valid 15-digit identifier (possible IMEI)"))
     if problems:
         print("PUBLIC TREE AUDIT FAILED", file=sys.stderr)
         for rel, why in problems:

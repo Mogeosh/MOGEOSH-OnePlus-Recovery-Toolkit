@@ -1,8 +1,8 @@
 # MOGEOSH OnePlus Recovery Toolkit
 
-**Version:** 0.0.1 (MVP) · **License:** MIT · **Status:** read-only tooling, validation and simulation
+**Version:** 0.0.2 (read-only) · **License:** MIT · **Status:** read-only tooling, validation and simulation
 
-MOGEOSH is a safety-first toolkit for inspecting Android recovery artifacts and preparing auditable recovery plans. It is not a universal phone flasher. In v0.0.1 the Rust CLI does **not** write to devices: it parses and validates input, reports host/device tooling, validates plans, and simulates scenarios.
+MOGEOSH is a safety-first toolkit for inspecting Android recovery artifacts and preparing auditable recovery plans. It is not a universal phone flasher. In v0.0.2 the Rust CLI still does **not** write to devices: it parses and validates input, merges sparse layers, verifies backup manifests, reports host/device tooling, validates plans, and simulates scenarios. v0.0.2 adds deterministic backup manifests, streaming sparse-layer overlay, and read-only Android diagnostics through adb.
 
 ## Safety boundary
 
@@ -44,6 +44,11 @@ mogeosh gpt <FILE> [--sector-size 4096] [--base-lba 0] [--json]
 mogeosh vbmeta <FILE> [--image <IMAGE>] [--partition <NAME>] [--json]
 mogeosh plan <FILE> [--json]
 mogeosh simulate [--scenario <NAME>] [--json]
+mogeosh sparse-info <FILE> [--json]
+mogeosh sparse-merge --out <RAW> <LAYER>... [--json]
+mogeosh manifest-create <DIR> <OUT> [--json]
+mogeosh manifest-verify <DIR> <MANIFEST> [--json]
+mogeosh android [--json]
 mogeosh gui [--port 8765]
 ```
 
@@ -62,6 +67,6 @@ Run `mogeosh --help` or `<command> --help` for the installed binary's exact opti
 ## Version scope
 
 - **0.0.1 — MVP:** Rust workspace, read-only CLI/GUI, parsing and validation, safety planning, simulation, and documentation.
-- **0.0.2 — planned, not implemented:** improve validation coverage, diagnostics, test fixtures, and compatibility documentation. Any future device-write capability would require a separately reviewed design, explicit authorization, independent safety enforcement, and new release notes; it is not promised here.
+- **0.0.2 — released:** deterministic SHA-256 backup manifests, streaming sparse-layer overlay (`sparse-merge`), sparse header inspection, read-only Android diagnostics (`android`), and expanded tests (23 Rust + 5 Python). No device-write capability. Any future device-write feature would require a separately reviewed design, explicit authorization, independent safety enforcement, and new release notes.
 
 See [LICENSE](LICENSE) (MIT).

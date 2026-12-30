@@ -15,6 +15,6 @@ Compatibility claims are deliberately narrow. “Verified” refers to the state
 - A test pass establishes only what that test exercises.
 - `doctor` detecting host tools or a device does not establish support or authorize action.
 - A valid plan, matching SHA-256, or successful simulator run is not proof of device compatibility, image authenticity, OEM authorization, or anti-rollback eligibility.
-- v0.0.1 Rust CLI has no device-write capability. Do not use the compatibility table as a flashing guide.
+- v0.0.2 Rust CLI has no device-write capability. Do not use the compatibility table as a flashing guide.
 
 Report a new result with exact public model/region/build information only when safe to disclose. Never attach IMEI, serial numbers, unique NV/calibration data, private logs, proprietary firmware, credentials, or local archive/source paths.

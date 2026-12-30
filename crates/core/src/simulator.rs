@@ -2,8 +2,7 @@
 //! It never opens a serial port and cannot write to a real phone.
 
 use crate::error::{Error, Result};
-use crate::safety::{classify, DeviceProfile, PlannedWrite, RecoveryPlan};
-use crate::ufs::oneplus_9r_le2100_a_only;
+use crate::safety::{DeviceProfile, PlannedWrite, RecoveryPlan};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -27,15 +26,8 @@ impl VirtualDevice {
     }
 
     pub fn from_default_profile() -> Self {
-        let g = oneplus_9r_le2100_a_only();
-        Self::new(DeviceProfile {
-            name: "simulated-oneplus-9r".into(),
-            model: "LE2100".into(),
-            soc: "SM8250".into(),
-            sector_size: g.sector_size,
-            lun_sectors: g.lun_sectors,
-            expected_gpt_sha256: None,
-        })
+        let plan = RecoveryPlan::read_only_default();
+        Self::new(plan.profile)
     }
 
     pub fn program(&mut self, plan: &RecoveryPlan, index: usize, payload: &[u8]) -> Result<()> {
@@ -97,7 +89,6 @@ pub fn demo_payload(label: &str) -> Vec<u8> {
 
 pub fn demo_plan() -> RecoveryPlan {
     let mut plan = RecoveryPlan::read_only_default();
-    plan.profile.name = "simulated-oneplus-9r".into();
     plan.profile.expected_gpt_sha256 = Some("0".repeat(64));
     plan.backup_verified = true;
     plan.backup_manifest_sha256 = Some("0".repeat(64));
@@ -124,8 +115,14 @@ pub fn run_demo(scenario: &str) -> Result<SimulationReport> {
     let protected_refused = {
         let mut p = plan.clone();
         p.writes[0].partition = "persist".into();
-        p.writes[0].class = Some(classify("persist"));
-        !p.validate().allowed
+        p.writes[0].class = None;
+        p.confirmation = Some(p.plan_sha256());
+        let report = p.validate();
+        !report.allowed
+            && report
+                .violations
+                .iter()
+                .any(|v| v.contains("protected unique/NV"))
     };
     let payload = demo_payload("boot_a");
     let mut device = VirtualDevice::from_default_profile();

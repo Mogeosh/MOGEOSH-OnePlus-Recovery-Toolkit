@@ -27,7 +27,7 @@ def parse_vbmeta(data: bytes) -> Vbmeta:
     if len(data) < 256 or data[:4] != b"AVB0": raise AVBError("missing/truncated AVB0 header")
     major, minor = struct.unpack_from(">II", data, 4)
     auth_size, aux_size, algorithm = struct.unpack_from(">QQI", data, 12)
-    desc_offset, desc_size = struct.unpack_from(">QQ", data, 104)
+    desc_offset, desc_size = struct.unpack_from(">QQ", data, 96)
     rollback = struct.unpack_from(">Q", data, 112)[0]
     flags = struct.unpack_from(">I", data, 120)[0]
     if 256 + auth_size + aux_size > len(data): raise AVBError("truncated vbmeta blocks")
@@ -60,11 +60,15 @@ def parse_vbmeta(data: bytes) -> Vbmeta:
                 "partition_name": payload[76:76+plen].decode("utf-8", "replace"),
                 "public_key": payload[76+plen:76+plen+klen]}))
         elif tag == 0: # property descriptor
-            if len(payload) < 64: raise AVBError("truncated property descriptor")
+            if len(payload) < 18: raise AVBError("truncated property descriptor")
             klen, vlen = struct.unpack_from(">QQ", payload)
-            if 64 + klen + 1 + vlen + 1 > len(payload): raise AVBError("invalid property lengths")
-            key = payload[64:64+klen].decode("utf-8", "replace")
-            value = payload[65+klen:65+klen+vlen].decode("utf-8", "replace")
+            key_end = 16 + klen
+            value_start = key_end + 1
+            value_end = value_start + vlen
+            if value_end + 1 > len(payload) or payload[key_end] != 0 or payload[value_end] != 0:
+                raise AVBError("invalid property lengths or terminators")
+            key = payload[16:key_end].decode("utf-8", "replace")
+            value = payload[value_start:value_end].decode("utf-8", "replace")
             descriptors.append(Descriptor(tag, {"key": key, "value": value}))
         else:
             descriptors.append(Descriptor(tag, {"raw": payload}))

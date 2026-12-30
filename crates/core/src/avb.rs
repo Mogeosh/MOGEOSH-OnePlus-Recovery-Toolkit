@@ -27,8 +27,8 @@ pub enum Descriptor {
     Hash {
         partition_name: String,
         image_size: u64,
-        algorithm_type: u32,
-        hash_len: u32,
+        hash_algorithm: String,
+        salt_hex: String,
         flags: u32,
         digest_hex: String,
     },
@@ -143,35 +143,48 @@ impl Vbmeta {
         })
     }
 
-    /// Compare a partition image with an AVB hash descriptor (SHA-256).
-    /// This deliberately does not claim RSA signature verification.
+    /// Compare a partition image with an AVB hash descriptor.
+    /// The AVB digest is SHA-256(salt || image) for the supported `sha256`
+    /// algorithm. RSA/public-key verification is intentionally not claimed.
     pub fn verify_hash(&self, partition: &str, image: &[u8]) -> Result<HashCheck> {
-        let d = self
+        let (expected_size, algorithm, salt_hex, expected_hex) = self
             .descriptors
             .iter()
             .find_map(|d| match d {
                 Descriptor::Hash {
                     partition_name,
                     image_size,
-                    algorithm_type,
+                    hash_algorithm,
+                    salt_hex,
                     digest_hex,
                     ..
-                } if partition_name == partition => {
-                    Some((*image_size, *algorithm_type, digest_hex.clone()))
-                }
+                } if partition_name == partition => Some((
+                    *image_size,
+                    hash_algorithm.clone(),
+                    salt_hex.clone(),
+                    digest_hex.clone(),
+                )),
                 _ => None,
             })
             .ok_or_else(|| Error::invalid("no hash descriptor for requested partition"))?;
-        let (expected_size, _alg, expected_hex) = d;
+        if !algorithm.eq_ignore_ascii_case("sha256") {
+            return Err(Error::Unsupported(format!(
+                "unsupported AVB hash algorithm: {algorithm}"
+            )));
+        }
+        let salt = hex_decode(&salt_hex)?;
+        let mut hasher = Sha256::new();
+        hasher.update(&salt);
+        hasher.update(image);
+        let actual = hex(&hasher.finalize());
         if image.len() as u64 != expected_size {
             return Ok(HashCheck {
                 partition: partition.to_string(),
                 match_: false,
                 reason: "image size mismatch".into(),
-                sha256_hex: hex(&Sha256::digest(image)),
+                sha256_hex: actual,
             });
         }
-        let actual = hex(&Sha256::digest(image));
         let ok = actual.eq_ignore_ascii_case(&expected_hex);
         Ok(HashCheck {
             partition: partition.to_string(),
@@ -228,39 +241,86 @@ impl AvbFooter {
 }
 
 fn parse_hash_descriptor(payload: &[u8]) -> Result<Descriptor> {
-    if payload.len() < 112 {
-        return Err(Error::invalid("hash descriptor shorter than 112 bytes"));
+    // Fixed part of AvbHashDescriptor after the 16-byte AvbDescriptor header:
+    // image_size (8), hash_algorithm[32], name_len, salt_len, digest_len, flags,
+    // reserved[60] => 116 bytes, followed by name, salt and digest.
+    const FIXED: usize = 116;
+    if payload.len() < FIXED {
+        return Err(Error::invalid(
+            "hash descriptor shorter than fixed 116-byte body",
+        ));
     }
-    let partition_name = payload[0..32].split(|b| *b == 0).next().unwrap_or(&[]);
-    let partition_name = String::from_utf8_lossy(partition_name).to_string();
-    let image_size = be_u64(payload, 32);
-    let algorithm_type = be_u32(payload, 40);
-    let hash_len = be_u32(payload, 44);
-    let flags = be_u32(payload, 48);
-    let digest = &payload[112..112 + hash_len as usize];
+    let image_size = be_u64(payload, 0);
+    let hash_algorithm = String::from_utf8_lossy(&payload[8..40])
+        .trim_end_matches('\0')
+        .to_string();
+    if hash_algorithm.is_empty() {
+        return Err(Error::invalid("hash descriptor has an empty algorithm"));
+    }
+    let name_len = be_u32(payload, 40) as usize;
+    let salt_len = be_u32(payload, 44) as usize;
+    let digest_len = be_u32(payload, 48) as usize;
+    let flags = be_u32(payload, 52);
+    let total = FIXED
+        .checked_add(name_len)
+        .and_then(|v| v.checked_add(salt_len))
+        .and_then(|v| v.checked_add(digest_len))
+        .ok_or_else(|| Error::invalid("hash descriptor lengths overflow"))?;
+    if total > payload.len() || payload[total..].iter().any(|b| *b != 0) {
+        return Err(Error::invalid(
+            "hash descriptor variable lengths do not match descriptor size",
+        ));
+    }
+    let name_end = FIXED + name_len;
+    let salt_end = name_end + salt_len;
+    let partition_name = String::from_utf8_lossy(&payload[FIXED..name_end])
+        .trim_end_matches('\0')
+        .to_string();
+    if partition_name.is_empty() {
+        return Err(Error::invalid(
+            "hash descriptor has an empty partition name",
+        ));
+    }
+    let salt_hex = hex(&payload[name_end..salt_end]);
+    let digest_hex = hex(&payload[salt_end..salt_end + digest_len]);
     Ok(Descriptor::Hash {
         partition_name,
         image_size,
-        algorithm_type,
-        hash_len,
+        hash_algorithm,
+        salt_hex,
         flags,
-        digest_hex: hex(digest),
+        digest_hex,
     })
 }
 
 fn parse_chain_descriptor(payload: &[u8]) -> Result<Descriptor> {
-    if payload.len() < 24 {
-        return Err(Error::invalid("chain descriptor too short"));
+    // AvbChainPartitionDescriptor fixed body after the 16-byte descriptor header:
+    // rollback_index_location, partition_name_len, public_key_len, flags (u32 each),
+    // reserved[60] => 76 bytes, followed by partition name and public key.
+    const FIXED: usize = 76;
+    if payload.len() < FIXED {
+        return Err(Error::invalid("chain descriptor shorter than 76-byte body"));
     }
-    let rollback_index_location = be_u64(payload, 0);
-    let name_len = be_u32(payload, 8) as usize;
-    let key_len = be_u32(payload, 12) as usize;
-    if 16 + name_len + key_len > payload.len() {
-        return Err(Error::invalid("chain descriptor lengths exceed payload"));
+    let rollback_index_location = be_u32(payload, 0) as u64;
+    let name_len = be_u32(payload, 4) as usize;
+    let key_len = be_u32(payload, 8) as usize;
+    let total = FIXED
+        .checked_add(name_len)
+        .and_then(|v| v.checked_add(key_len))
+        .ok_or_else(|| Error::invalid("chain descriptor lengths overflow"))?;
+    if total > payload.len() || payload[total..].iter().any(|b| *b != 0) {
+        return Err(Error::invalid(
+            "chain descriptor variable lengths do not match descriptor size",
+        ));
     }
-    let partition_name = String::from_utf8_lossy(&payload[16..16 + name_len])
+    let partition_name = String::from_utf8_lossy(&payload[FIXED..FIXED + name_len])
         .trim_end_matches('\0')
         .to_string();
+    if partition_name.is_empty() {
+        return Err(Error::invalid(
+            "chain descriptor has an empty partition name",
+        ));
+    }
     Ok(Descriptor::ChainPartition {
         partition_name,
         rollback_index_location,
@@ -269,20 +329,37 @@ fn parse_chain_descriptor(payload: &[u8]) -> Result<Descriptor> {
 }
 
 fn parse_property_descriptor(payload: &[u8]) -> Result<Descriptor> {
-    if payload.len() < 16 {
+    // key_num_bytes / value_num_bytes exclude the terminating NUL bytes;
+    // layout is: key bytes, NUL, value bytes, NUL, zero padding to 8 bytes.
+    if payload.len() < 18 {
         return Err(Error::invalid("property descriptor too short"));
     }
     let key_len = be_u64(payload, 0) as usize;
     let value_len = be_u64(payload, 8) as usize;
-    if 16 + key_len + value_len > payload.len() {
-        return Err(Error::invalid("property descriptor lengths exceed payload"));
+    let key_start: usize = 16;
+    let key_end = key_start
+        .checked_add(key_len)
+        .ok_or_else(|| Error::invalid("property key length overflow"))?;
+    let value_start = key_end
+        .checked_add(1)
+        .ok_or_else(|| Error::invalid("property value offset overflow"))?;
+    let value_end = value_start
+        .checked_add(value_len)
+        .ok_or_else(|| Error::invalid("property value length overflow"))?;
+    let nul_end = value_end
+        .checked_add(1)
+        .ok_or_else(|| Error::invalid("property terminator overflow"))?;
+    if nul_end > payload.len()
+        || payload[key_end] != 0
+        || payload[value_end] != 0
+        || payload[nul_end..].iter().any(|b| *b != 0)
+    {
+        return Err(Error::invalid(
+            "property descriptor lengths or terminators are invalid",
+        ));
     }
-    let key = String::from_utf8_lossy(&payload[16..16 + key_len])
-        .trim_end_matches('\0')
-        .to_string();
-    let value = String::from_utf8_lossy(&payload[16 + key_len..16 + key_len + value_len])
-        .trim_end_matches('\0')
-        .to_string();
+    let key = String::from_utf8_lossy(&payload[key_start..key_end]).to_string();
+    let value = String::from_utf8_lossy(&payload[value_start..value_end]).to_string();
     Ok(Descriptor::Property { key, value })
 }
 
@@ -301,6 +378,19 @@ fn be_u64(data: &[u8], off: usize) -> u64 {
         data[off + 7],
     ])
 }
+fn hex_decode(value: &str) -> Result<Vec<u8>> {
+    if value.len() % 2 != 0 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::invalid("invalid hexadecimal salt"));
+    }
+    let mut out = Vec::with_capacity(value.len() / 2);
+    for i in (0..value.len()).step_by(2) {
+        let byte = u8::from_str_radix(&value[i..i + 2], 16)
+            .map_err(|_| Error::invalid("invalid hexadecimal salt"))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -313,12 +403,15 @@ mod tests {
         let k = key.as_bytes();
         let v = value.as_bytes();
         let mut p = Vec::new();
-        p.extend_from_slice(&(k.len() as u64 + 1).to_be_bytes());
-        p.extend_from_slice(&(v.len() as u64 + 1).to_be_bytes());
+        p.extend_from_slice(&(k.len() as u64).to_be_bytes());
+        p.extend_from_slice(&(v.len() as u64).to_be_bytes());
         p.extend_from_slice(k);
         p.push(0);
         p.extend_from_slice(v);
         p.push(0);
+        while p.len() % 8 != 0 {
+            p.push(0);
+        }
         let mut d = Vec::new();
         d.extend_from_slice(&0u64.to_be_bytes());
         d.extend_from_slice(&(p.len() as u64).to_be_bytes());
@@ -357,5 +450,46 @@ mod tests {
         let f = AvbFooter::find_in(&img).unwrap();
         assert_eq!(f.original_image_size, 128);
         assert_eq!(f.vbmeta_size, 64);
+    }
+    fn hash_descriptor(name: &str, salt: &[u8], digest: &[u8], image_size: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&image_size.to_be_bytes());
+        let mut alg = [0u8; 32];
+        alg[..6].copy_from_slice(b"sha256");
+        body.extend_from_slice(&alg);
+        body.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        body.extend_from_slice(&(salt.len() as u32).to_be_bytes());
+        body.extend_from_slice(&(digest.len() as u32).to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&[0u8; 60]);
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(salt);
+        body.extend_from_slice(digest);
+        let mut d = Vec::new();
+        d.extend_from_slice(&2u64.to_be_bytes());
+        d.extend_from_slice(&(body.len() as u64).to_be_bytes());
+        d.extend_from_slice(&body);
+        d
+    }
+
+    #[test]
+    fn parses_and_verifies_salted_hash_descriptor() {
+        let image = b"partition-image";
+        let salt = b"salt-123";
+        let mut h = Sha256::new();
+        h.update(salt);
+        h.update(image);
+        let digest = h.finalize();
+        let desc = hash_descriptor("boot_a", salt, &digest, image.len() as u64);
+        let mut meta = vec![0u8; HEADER_SIZE + desc.len()];
+        meta[0..4].copy_from_slice(AVB_MAGIC);
+        meta[4..8].copy_from_slice(&1u32.to_be_bytes());
+        meta[104..112].copy_from_slice(&(desc.len() as u64).to_be_bytes());
+        meta[HEADER_SIZE..].copy_from_slice(&desc);
+        let v = Vbmeta::parse(&meta).unwrap();
+        let check = v.verify_hash("boot_a", image).unwrap();
+        assert!(check.match_, "{}", check.reason);
+        let bad = v.verify_hash("boot_a", b"other-image").unwrap();
+        assert!(!bad.match_);
     }
 }

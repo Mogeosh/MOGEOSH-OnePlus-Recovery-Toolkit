@@ -1,14 +1,11 @@
 //! Deterministic backup manifest create/verify helpers.
-//!
-//! A manifest is a plain JSON list of relative paths, sizes and SHA-256
-//! digests. It allows a user to prove that a backup copy is complete before a
-//! recovery plan is allowed to set `backup_verified = true`.
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManifestEntry {
@@ -31,6 +28,7 @@ pub struct ManifestVerification {
     pub missing: Vec<String>,
     pub mismatched: Vec<String>,
     pub extra: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 impl BackupManifest {
@@ -50,13 +48,85 @@ impl BackupManifest {
     }
 
     pub fn verify(&self, root: &Path) -> ManifestVerification {
+        let mut errors = Vec::new();
         let mut missing = Vec::new();
         let mut mismatched = Vec::new();
+        if self.schema != 1 {
+            errors.push("unsupported manifest schema".into());
+        }
+        if self.algorithm != "sha256" {
+            errors.push("unsupported manifest algorithm".into());
+        }
+        if self.files.is_empty() {
+            errors.push("manifest has no files".into());
+        }
+        let root_meta = match fs::symlink_metadata(root) {
+            Ok(m) => m,
+            Err(_) => {
+                errors.push("backup root does not exist".into());
+                return ManifestVerification {
+                    ok: false,
+                    checked: 0,
+                    missing,
+                    mismatched,
+                    extra: Vec::new(),
+                    errors,
+                };
+            }
+        };
+        if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+            errors.push("backup root is not a real directory".into());
+            return ManifestVerification {
+                ok: false,
+                checked: 0,
+                missing,
+                mismatched,
+                extra: Vec::new(),
+                errors,
+            };
+        }
+        let root_canon = match fs::canonicalize(root) {
+            Ok(v) => v,
+            Err(_) => {
+                errors.push("cannot canonicalize backup root".into());
+                return ManifestVerification {
+                    ok: false,
+                    checked: 0,
+                    missing,
+                    mismatched,
+                    extra: Vec::new(),
+                    errors,
+                };
+            }
+        };
+        let mut seen = HashSet::new();
         for entry in &self.files {
-            let p = root.join(&entry.path);
-            if !p.is_file() {
-                missing.push(entry.path.clone());
+            if !safe_relative_path(&entry.path) {
+                errors.push(format!("unsafe manifest path: {}", entry.path));
                 continue;
+            }
+            if !seen.insert(entry.path.as_str()) {
+                errors.push(format!("duplicate manifest path: {}", entry.path));
+                continue;
+            }
+            let p = root.join(&entry.path);
+            let meta = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(_) => {
+                    missing.push(entry.path.clone());
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                mismatched.push(entry.path.clone());
+                continue;
+            }
+            match fs::canonicalize(&p) {
+                Ok(c) if c.starts_with(&root_canon) => {}
+                _ => {
+                    mismatched.push(entry.path.clone());
+                    continue;
+                }
             }
             match sha256_file(&p) {
                 Ok((size, sha)) => {
@@ -67,24 +137,26 @@ impl BackupManifest {
                 Err(_) => mismatched.push(entry.path.clone()),
             }
         }
-        let listed: std::collections::HashSet<&str> =
-            self.files.iter().map(|e| e.path.as_str()).collect();
+        let listed: HashSet<&str> = self.files.iter().map(|e| e.path.as_str()).collect();
         let mut extra = Vec::new();
         let mut disk = Vec::new();
-        let _ = collect_names(root, root, &mut disk);
+        if let Err(e) = collect_names(root, root, &mut disk) {
+            errors.push(format!("cannot traverse backup root: {e}"));
+        }
         for p in disk {
             if !listed.contains(p.as_str()) {
                 extra.push(p);
             }
         }
         extra.sort();
-        let ok = missing.is_empty() && mismatched.is_empty();
+        let ok = errors.is_empty() && missing.is_empty() && mismatched.is_empty();
         ManifestVerification {
             ok,
             checked: self.files.len(),
             missing,
             mismatched,
             extra,
+            errors,
         }
     }
 }
@@ -92,7 +164,7 @@ impl BackupManifest {
 pub fn sha256_file(path: &Path) -> Result<(u64, String)> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 1024 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     let mut size = 0u64;
     loop {
         use std::io::Read;
@@ -106,21 +178,39 @@ pub fn sha256_file(path: &Path) -> Result<(u64, String)> {
     Ok((size, hex(&hasher.finalize())))
 }
 
+pub fn safe_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') || path.contains('\\') || path.contains(':') {
+        return false;
+    }
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut components = 0usize;
+    for c in path.components() {
+        match c {
+            Component::Normal(_) => components += 1,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    components > 0
+}
+
 fn collect_files(
     root: &Path,
     dir: &Path,
     out: &mut Vec<ManifestEntry>,
     skip: Option<&Path>,
 ) -> Result<()> {
-    let mut children: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        children.push(entry.path());
+    }
     children.sort();
     for path in children {
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
+        let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -137,6 +227,9 @@ fn collect_files(
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            if !safe_relative_path(&rel) {
+                return Err(Error::invalid("generated unsafe relative path"));
+            }
             let (size, sha) = sha256_file(&path)?;
             out.push(ManifestEntry {
                 path: rel,
@@ -149,7 +242,8 @@ fn collect_files(
 }
 
 fn collect_names(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
-    for entry in fs::read_dir(dir)?.filter_map(|e| e.ok()) {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
@@ -192,6 +286,42 @@ mod tests {
         let v = manifest.verify(&root);
         assert!(!v.ok);
         assert_eq!(v.mismatched, vec!["sub/b.txt".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_escaping_paths_missing_root_and_empty_manifest() {
+        assert!(!safe_relative_path("../etc/passwd"));
+        assert!(!safe_relative_path("/etc/passwd"));
+        assert!(!safe_relative_path("C:\\Windows\\win.ini"));
+        assert!(safe_relative_path("sub/b.txt"));
+        let empty = BackupManifest {
+            schema: 1,
+            algorithm: "sha256".into(),
+            files: Vec::new(),
+        };
+        assert!(
+            !empty
+                .verify(&std::env::temp_dir().join("definitely-missing-mogeosh-dir"))
+                .ok
+        );
+        let root =
+            std::env::temp_dir().join(format!("mogeosh-manifest-escape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("ok.txt"), b"ok").unwrap();
+        let bad = BackupManifest {
+            schema: 1,
+            algorithm: "sha256".into(),
+            files: vec![ManifestEntry {
+                path: "../outside".into(),
+                size: 2,
+                sha256: "0".repeat(64),
+            }],
+        };
+        let v = bad.verify(&root);
+        assert!(!v.ok);
+        assert!(v.errors.iter().any(|e| e.contains("unsafe")));
         let _ = fs::remove_dir_all(&root);
     }
 }

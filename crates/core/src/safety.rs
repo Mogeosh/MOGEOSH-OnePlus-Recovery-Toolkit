@@ -187,6 +187,32 @@ pub struct PlanReport {
     pub unknown_count: usize,
 }
 
+/// Trusted profiles are closed and explicit: a plan cannot invent arbitrary geometry.
+pub fn trusted_profiles() -> Vec<DeviceProfile> {
+    vec![
+        DeviceProfile {
+            name: "oneplus-9r-le2100".into(),
+            model: "LE2100".into(),
+            soc: "SM8250".into(),
+            sector_size: 4096,
+            lun_sectors: vec![30_513_152, 2_048, 2_048, 32_768, 655_360, 32_768],
+            expected_gpt_sha256: None,
+        },
+        DeviceProfile {
+            name: "oneplus-9r-le2101-h31".into(),
+            model: "LE2101".into(),
+            soc: "SM8250".into(),
+            sector_size: 4096,
+            lun_sectors: vec![30_513_152, 2_048, 2_048, 32_768, 655_360, 32_768],
+            expected_gpt_sha256: None,
+        },
+    ]
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl RecoveryPlan {
     pub fn plan_sha256(&self) -> String {
         let mut clone = self.clone();
@@ -198,14 +224,7 @@ impl RecoveryPlan {
     pub fn read_only_default() -> Self {
         Self {
             schema: 1,
-            profile: DeviceProfile {
-                name: "oneplus-9r-le2100".into(),
-                model: "LE2100".into(),
-                soc: "SM8250".into(),
-                sector_size: 4096,
-                lun_sectors: vec![30_513_152, 2_048, 2_048, 32_768, 655_360, 32_768],
-                expected_gpt_sha256: None,
-            },
+            profile: trusted_profiles()[0].clone(),
             backup_manifest_sha256: None,
             backup_verified: false,
             reads_only: true,
@@ -221,6 +240,17 @@ impl RecoveryPlan {
         if self.schema != 1 {
             violations.push("unsupported plan schema".into());
         }
+        let trusted = trusted_profiles();
+        let profile_matches = trusted.iter().any(|p| {
+            p.name == self.profile.name
+                && p.model == self.profile.model
+                && p.soc == self.profile.soc
+                && p.sector_size == self.profile.sector_size
+                && p.lun_sectors == self.profile.lun_sectors
+        });
+        if !profile_matches {
+            violations.push("profile does not match a trusted device profile".into());
+        }
         if self.profile.sector_size != 4096 && self.profile.sector_size != 512 {
             violations.push("invalid sector size".into());
         }
@@ -234,16 +264,32 @@ impl RecoveryPlan {
             if !self.backup_verified {
                 violations.push("write mode requires backup_verified=true".into());
             }
-            if self.backup_manifest_sha256.as_deref().unwrap_or("").len() != 64 {
+            if !self
+                .backup_manifest_sha256
+                .as_deref()
+                .map(is_sha256_hex)
+                .unwrap_or(false)
+            {
                 violations.push("write mode requires a 64-hex backup manifest digest".into());
             }
             let expected = self.plan_sha256();
             if self.confirmation.as_deref() != Some(expected.as_str()) {
                 violations.push("explicit confirmation must equal the plan digest".into());
             }
+        } else if !self.writes.is_empty() {
+            violations.push("read-only plan must not contain write operations".into());
         }
         for w in &self.writes {
-            let class = w.class.unwrap_or_else(|| classify(&w.partition));
+            // Never trust a caller-supplied class: classify from the name.
+            let class = classify(&w.partition);
+            if let Some(declared) = w.class {
+                if declared != class {
+                    violations.push(format!(
+                        "declared class does not match computed class for {}",
+                        w.partition
+                    ));
+                }
+            }
             if class == PartitionClass::UniqueCalibration {
                 protected += 1;
                 violations.push(format!(
@@ -255,8 +301,8 @@ impl RecoveryPlan {
                 unknown += 1;
                 violations.push(format!("unknown partition refused: {}", w.partition));
             }
-            if w.source_sha256.len() != 64 || w.expected_padded_sha256.len() != 64 {
-                violations.push(format!("hash must be 64 hex chars for {}", w.partition));
+            if !is_sha256_hex(&w.source_sha256) || !is_sha256_hex(&w.expected_padded_sha256) {
+                violations.push(format!("hashes must be 64 hex chars for {}", w.partition));
             }
             if w.sectors == 0 {
                 violations.push(format!("zero sector write refused: {}", w.partition));
@@ -268,20 +314,30 @@ impl RecoveryPlan {
                     continue;
                 }
             };
-            let end = w.start_sector.saturating_add(w.sectors as u64);
-            if w.start_sector.checked_add(w.sectors as u64).is_none() || end > total {
+            let end = match w.start_sector.checked_add(w.sectors as u64) {
+                Some(v) => v,
+                None => {
+                    violations.push(format!("range overflows for {}", w.partition));
+                    continue;
+                }
+            };
+            if end > total {
                 violations.push(format!("range outside LUN {} for {}", w.lun, w.partition));
             }
-            if w.start_sector.saturating_mul(sector_size) % sector_size != 0 {
-                violations.push(format!("unaligned write for {}", w.partition));
-            }
-            if class == PartitionClass::UserData && !self.reads_only && self.confirmation.is_none()
-            {
-                violations.push("userdata write requires explicit confirmation".into());
+            if sector_size > 0 {
+                let byte_start = match w.start_sector.checked_mul(sector_size) {
+                    Some(v) => v,
+                    None => {
+                        violations.push(format!("byte offset overflows for {}", w.partition));
+                        continue;
+                    }
+                };
+                if byte_start % sector_size != 0 {
+                    violations.push(format!("unaligned write for {}", w.partition));
+                }
             }
         }
-        // Overlap detection across writes (GPT entries are written by explicit
-        // low-level transport, never silently by this planner).
+        // Overlap detection across writes.
         for i in 0..self.writes.len() {
             for j in (i + 1)..self.writes.len() {
                 let a = &self.writes[i];
@@ -317,7 +373,7 @@ fn hex(data: &[u8]) -> String {
 }
 
 pub fn validate_sector_hash_length(value: &str) -> Result<()> {
-    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_sha256_hex(value) {
         return Err(Error::InvalidArgument(
             "expected 64 hexadecimal SHA-256 characters".into(),
         ));
@@ -374,5 +430,43 @@ mod tests {
         let report = plan.validate();
         assert!(!report.allowed);
         assert!(report.violations.iter().any(|v| v.contains("protected")));
+    }
+    #[test]
+    fn read_only_with_writes_declared_class_lie_and_untrusted_profile_are_refused() {
+        let mut plan = RecoveryPlan::read_only_default();
+        plan.writes = vec![PlannedWrite {
+            lun: 0,
+            partition: "persist".into(),
+            start_sector: 8,
+            sectors: 8192,
+            source_sha256: "0".repeat(64),
+            expected_padded_sha256: "0".repeat(64),
+            class: Some(PartitionClass::BootChain),
+        }];
+        let report = plan.validate();
+        assert!(!report.allowed);
+        assert!(report.violations.iter().any(|v| v.contains("read-only")));
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| v.contains("declared class")));
+        assert!(report.violations.iter().any(|v| v.contains("protected")));
+
+        let mut untrusted = RecoveryPlan::read_only_default();
+        untrusted.profile.name = "invented-device".into();
+        untrusted.profile.sector_size = 0;
+        untrusted.writes = vec![PlannedWrite {
+            lun: 0,
+            partition: "boot_a".into(),
+            start_sector: 0,
+            sectors: 1,
+            source_sha256: "z".repeat(64),
+            expected_padded_sha256: "0".repeat(64),
+            class: None,
+        }];
+        let report = untrusted.validate();
+        assert!(!report.allowed);
+        assert!(report.violations.iter().any(|v| v.contains("trusted")));
+        assert!(report.violations.iter().any(|v| v.contains("64 hex")));
     }
 }
