@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MOGEOSH OnePlus Recovery Toolkit</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1020;--panel:#11182c;--panel2:#0e1526;--line:#24304c;--text:#e8eefc;--muted:#91a0bd;--accent:#68e0b0;--accent2:#6aa8ff;--warn:#ffcf70;--danger:#ff7d8c}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 500px at 85% -10%,#1c3158 0,transparent 60%),var(--bg);color:var(--text);font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+header{padding:30px 26px 18px;max-width:1180px;margin:auto;display:flex;gap:18px;align-items:flex-end;justify-content:space-between;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:13px}
+.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;color:#07101f;font-weight:900;font-size:19px;box-shadow:0 10px 28px #3e8cff33}
+h1{font-size:23px;margin:0;letter-spacing:-.02em}.sub{color:var(--muted);font-size:13px;margin-top:3px}
+.badge{border:1px solid #2d6f59;background:#0f2a25;color:var(--accent);padding:7px 11px;border-radius:999px;font-size:12px;font-weight:650}
+main{max-width:1180px;margin:0 auto;padding:12px 26px 44px}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:14px 0 22px}
+@media(max-width:850px){.grid{grid-template-columns:repeat(2,1fr)}}
+.card{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);border-radius:16px;padding:18px;min-height:118px;box-shadow:0 18px 40px #00000022}
+.label{font-size:11px;letter-spacing:.13em;text-transform:uppercase;color:var(--muted);font-weight:700}
+.value{font-size:25px;margin-top:10px;font-weight:750;letter-spacing:-.02em}
+.value.ok{color:var(--accent)}.value.warn{color:var(--warn)}
+.small{font-size:12px;color:var(--muted);margin-top:5px}
+.cols{display:grid;grid-template-columns:1.15fr .85fr;gap:16px}@media(max-width:850px){.cols{grid-template-columns:1fr}}
+h2{font-size:15px;margin:0 0 12px;letter-spacing:.01em}.panel{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:19px}
+ul.clean{list-style:none;padding:0;margin:0}ul.clean li{padding:10px 0;border-bottom:1px solid #1c2740;display:flex;justify-content:space-between;gap:14px}ul.clean li:last-child{border:0}
+.k{color:var(--muted)}.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+pre{background:#090e1a;border:1px solid var(--line);border-radius:12px;padding:15px;overflow:auto;color:#cfe2ff;font:12px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace}
+.btn{display:inline-block;margin-top:6px;border:1px solid #355783;background:#162848;color:#e8f1ff;border-radius:10px;padding:9px 13px;font-weight:650;text-decoration:none;cursor:pointer}
+.btn.primary{border-color:#2f7f68;background:#12382f;color:var(--accent)}
+footer{color:#6f7d9a;font-size:12px;padding:12px 26px 30px;max-width:1180px;margin:auto}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><div class="logo">M</div><div><h1>MOGEOSH OnePlus Recovery Toolkit</h1><div class="sub">Read-only first · Qualcomm EDL · GPT / AVB / sparse validation · device simulator</div></div></div>
+  <div class="badge">read-only default</div>
+</header>
+<main>
+  <div class="grid">
+    <div class="card"><div class="label">Toolkit</div><div class="value" id="version">—</div><div class="small">Rust core + reference Python</div></div>
+    <div class="card"><div class="label">ADB</div><div class="value" id="adb">—</div><div class="small">count only; serials hidden</div></div>
+    <div class="card"><div class="label">Fastboot</div><div class="value" id="fastboot">—</div><div class="small">count only; serials hidden</div></div>
+    <div class="card"><div class="label">Write execution</div><div class="value warn">OFF</div><div class="small">explicit plan + confirmation required</div></div>
+  </div>
+  <div class="cols">
+    <section class="panel">
+      <h2>Start here</h2>
+      <p style="color:var(--muted);margin-top:0">A safety-first workbench for OnePlus/Qualcomm recovery research. Every workflow starts read-only; protected NV/calibration partitions are refused by policy.</p>
+      <pre>mogeosh doctor
+mogeosh gpt inspect gpt_main4.bin --sector-size 4096
+mogeosh vbmeta inspect vbmeta.img --image boot.img --partition boot_a
+mogeosh plan validate plan.json
+mogeosh simulate --scenario happy
+mogeosh gui --port 8765</pre>
+      <a class="btn primary" href="/api/status" target="_blank">live status JSON</a>
+      <a class="btn" href="https://github.com/Mogeosh/MOGEOSH-OnePlus-Recovery-Toolkit" target="_blank" rel="noreferrer">GitHub</a>
+    </section>
+    <section class="panel">
+      <h2>Safety contract</h2>
+      <ul class="clean">
+        <li><span class="k">Default mode</span><span class="mono">READ-ONLY</span></li>
+        <li><span class="k">Protected data</span><span class="mono">persist · NV · FSG</span></li>
+        <li><span class="k">Unknown config</span><span class="mono">REFUSED</span></li>
+        <li><span class="k">Authorization bypass</span><span class="mono">NONE</span></li>
+        <li><span class="k">Hardware tested</span><span class="mono">9R LE2100 · Win</span></li>
+      </ul>
+      <div class="small" style="margin-top:12px">First confirmed device: OnePlus 9R LE2100, LPDDR5, 8/128 GB. No universal compatibility claim.</div>
+    </section>
+  </div>
+</main>
+<footer>MIT licensed · no factory binaries, keys or personal device data are shipped with this toolkit.</footer>
+<script>
+async function refresh(){
+  try{
+    const r=await fetch('/api/status',{cache:'no-store'});const s=await r.json();
+    version.textContent=s.version||'0.0.1';
+    adb.textContent=s.adb?.available?(s.adb.device_count>0?s.adb.device_count+' device(s)':'available'):'not found';
+    adb.className='value '+(s.adb?.device_count>0?'ok':'');
+    fastboot.textContent=s.fastboot?.available?(s.fastboot.device_count>0?s.fastboot.device_count+' device(s)':'available'):'not found';
+    fastboot.className='value '+(s.fastboot?.device_count>0?'ok':'');
+  }catch(e){}
+}
+refresh();setInterval(refresh,5000);
+</script>
+</body>
+</html>

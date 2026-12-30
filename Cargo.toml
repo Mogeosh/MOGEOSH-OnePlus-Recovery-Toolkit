@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/core", "crates/cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+authors = ["MOGEOSH Recovery Toolkit contributors"]
+repository = "https://github.com/Mogeosh/MOGEOSH-OnePlus-Recovery-Toolkit"
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
