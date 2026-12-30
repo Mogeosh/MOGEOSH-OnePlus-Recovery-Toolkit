@@ -14,6 +14,7 @@ pub mod safety;
 pub mod sahara;
 pub mod simulator;
 pub mod sparse;
+pub mod transport;
 pub mod ufs;
 
 pub use error::{Error, Result};

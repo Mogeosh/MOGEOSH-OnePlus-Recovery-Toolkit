@@ -8,7 +8,7 @@ Thanks for helping improve MOGEOSH. Contributions should preserve the read-only 
 - Keep changes focused and explain user-visible behavior and safety implications.
 - Do not add proprietary firmware, device keys, credentials, private logs, personal identifiers, IMEI/serial numbers, unique NV/calibration data, or local paths.
 - Do not add authorization or anti-rollback bypasses, or imply that plan validation is authorization.
-- Do not add a device-write path without a separately reviewed design and explicit project approval. No such path is part of v0.0.2.
+- Do not add a device-write path without a separately reviewed design and explicit project approval. No such path is part of v0.0.3.
 
 ## Development checks
 

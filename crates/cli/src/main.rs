@@ -1,3 +1,5 @@
+mod host_edl;
+
 use clap::{Parser, Subcommand};
 use mogeosh_core::avb::Vbmeta;
 use mogeosh_core::gpt::Gpt;
@@ -30,6 +32,11 @@ enum Commands {
     Version,
     /// Inspect host tools and Android devices without printing serial numbers.
     Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Count Qualcomm EDL devices in the Windows PnP inventory without opening them.
+    Devices {
         #[arg(long)]
         json: bool,
     },
@@ -114,6 +121,7 @@ fn main() {
             0
         }
         Commands::Doctor { json: as_json } => cmd_doctor(*as_json),
+        Commands::Devices { json: as_json } => cmd_devices(*as_json),
         Commands::Gpt {
             file,
             sector_size,
@@ -260,6 +268,30 @@ fn cmd_doctor(as_json: bool) -> i32 {
         println!("safety: read-only by default");
     }
     0
+}
+
+fn cmd_devices(as_json: bool) -> i32 {
+    let summary = host_edl::edl_summary();
+    if as_json {
+        println!("{}", json!({"edl": summary}));
+    } else {
+        match summary.status {
+            "available" => println!(
+                "Qualcomm EDL: {} device(s), {} without an OS PnP problem",
+                summary.device_count, summary.ready_count
+            ),
+            "unsupported" => println!("Qualcomm EDL inventory is not supported on this platform"),
+            _ => eprintln!(
+                "Qualcomm EDL inventory failed ({})",
+                summary.error.unwrap_or("unknown")
+            ),
+        }
+    }
+    if summary.status == "available" {
+        0
+    } else {
+        2
+    }
 }
 
 fn cmd_gpt(file: &PathBuf, sector_size: u32, base_lba: u64, as_json: bool) -> i32 {

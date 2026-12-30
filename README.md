@@ -1,8 +1,8 @@
 # MOGEOSH OnePlus Recovery Toolkit
 
-**Version:** 0.0.2 (read-only) · **License:** MIT · **Status:** read-only tooling, validation and simulation
+**Version:** 0.0.3 (read-only) · **License:** MIT · **Status:** read-only tooling, validation and simulation
 
-MOGEOSH is a safety-first toolkit for inspecting Android recovery artifacts and preparing auditable recovery plans. It is not a universal phone flasher. In v0.0.2 the Rust CLI still does **not** write to devices: it parses and validates input, merges sparse layers, verifies backup manifests, reports host/device tooling, validates plans, and simulates scenarios. v0.0.2 adds deterministic backup manifests, streaming sparse-layer overlay, and read-only Android diagnostics through adb.
+MOGEOSH is a safety-first toolkit for inspecting Android recovery artifacts and preparing auditable recovery plans. It is not a universal phone flasher. In v0.0.3 the Rust CLI still does **not** write to devices: it parses and validates input, merges sparse layers, verifies backup manifests, reports host/device tooling, validates plans, and simulates scenarios. v0.0.2 adds deterministic backup manifests, streaming sparse-layer overlay, and read-only Android diagnostics through adb.
 
 ## Safety boundary
 
@@ -40,6 +40,7 @@ The executable is `target/release/mogeosh.exe`. On Linux, install the Rust stabl
 ```text
 mogeosh version
 mogeosh doctor [--json]
+mogeosh devices [--json]
 mogeosh gpt <FILE> [--sector-size 4096] [--base-lba 0] [--json]
 mogeosh vbmeta <FILE> [--image <IMAGE>] [--partition <NAME>] [--json]
 mogeosh plan <FILE> [--json]
@@ -52,12 +53,13 @@ mogeosh android [--json]
 mogeosh gui [--port 8765]
 ```
 
-Run `mogeosh --help` or `<command> --help` for the installed binary's exact options. `gui` serves a local read-only dashboard on `127.0.0.1`.
+Run `mogeosh --help` or `<command> --help` for the installed binary's exact options. `gui` serves a local read-only dashboard on `127.0.0.1`. `devices` reads the Windows PnP inventory for Qualcomm EDL; it does not open a port or check service authorization. `sparse-merge` requires a new output path on a filesystem that supports hard links.
 
 ## Documentation
 
 - [User guide](docs/USER_GUIDE.md)
 - [Architecture](docs/ARCHITECTURE.md)
+- [Production roadmap](docs/PRODUCTION_ROADMAP.md)
 - [Security model](docs/SECURITY_MODEL.md)
 - [Compatibility](docs/COMPATIBILITY.md)
 - [Security reporting](SECURITY.md)
@@ -68,5 +70,7 @@ Run `mogeosh --help` or `<command> --help` for the installed binary's exact opti
 
 - **0.0.1 — MVP:** Rust workspace, read-only CLI/GUI, parsing and validation, safety planning, simulation, and documentation.
 - **0.0.2 — released:** deterministic SHA-256 backup manifests, streaming sparse-layer overlay (`sparse-merge`), sparse header inspection, read-only Android diagnostics (`android`), and expanded tests (23 Rust + 5 Python). No device-write capability. Any future device-write feature would require a separately reviewed design, explicit authorization, independent safety enforcement, and new release notes.
+
+- **0.0.3:** passive Windows EDL discovery, hardware-free mock/transport for bounded frame reads, and non-clobbering sparse exports. No live EDL transport or device writes.
 
 See [LICENSE](LICENSE) (MIT).

@@ -2,6 +2,13 @@
 
 Notable changes are recorded here. This project follows a pre-1.0 versioning approach; behavior and compatibility may change between releases.
 
+## [0.0.3] — Passive discovery and safer offline output
+
+- Added `devices [--json]` on Windows: anonymized Qualcomm EDL PnP counts without opening a device. Other platforms explicitly report unsupported.
+- Added a receive-only Sahara frame reader and scripted mock with bounded frames, a delegated deadline and fatal transport errors. No live backend is connected.
+- Sparse file export refuses existing destinations, truncated inputs, trailing bytes and unsupported checksums. Requires hard-link support and limits expanded output to 256 GiB per export.
+- Added CLI-level and transport fault regressions. Device writes remain disabled.
+
 ## [0.0.1] — MVP
 
 - Initial Rust workspace with `mogeosh-core` and `mogeosh` CLI.

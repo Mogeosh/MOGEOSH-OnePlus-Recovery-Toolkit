@@ -204,88 +204,9 @@ pub fn inspect_file(path: &Path) -> Result<SparseHeader> {
     parse_header_only(&prefix)
 }
 
-/// Expand a sparse file to raw, streaming without loading it all into RAM.
+/// Expand one sparse layer with the same no-clobber guarantees as an overlay.
 pub fn expand_file(src: &Path, dst: &Path) -> Result<u64> {
-    let mut input = File::open(src)?;
-    let mut out = File::create(dst)?;
-    let mut prefix = [0u8; 28];
-    input.read_exact(&mut prefix)?;
-    let header = parse_header_only(&prefix)?;
-    let bs = header.block_size as u64;
-    let mut written = 0u64;
-    let mut remaining_chunks = header.total_chunks;
-    input.seek(SeekFrom::Start(header.file_header_size as u64))?;
-    while remaining_chunks > 0 {
-        let mut ch = [0u8; 12];
-        input.read_exact(&mut ch)?;
-        let kind = u16::from_le_bytes([ch[0], ch[1]]);
-        let _reserved = u16::from_le_bytes([ch[2], ch[3]]);
-        let blocks = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
-        let total = u32::from_le_bytes([ch[8], ch[9], ch[10], ch[11]]) as usize;
-        if total < 12 {
-            return Err(Error::invalid("malformed sparse chunk header in file"));
-        }
-        let payload = total - 12;
-        match kind {
-            CHUNK_RAW => {
-                let expected = blocks * bs;
-                if expected != payload as u64 {
-                    return Err(Error::invalid("RAW size mismatch in sparse file"));
-                }
-                let mut buf = vec![0u8; 1024 * 1024];
-                let mut left = payload;
-                while left > 0 {
-                    let n = left.min(buf.len());
-                    input.read_exact(&mut buf[..n])?;
-                    out.write_all(&buf[..n])?;
-                    left -= n;
-                }
-                written += expected;
-            }
-            CHUNK_FILL => {
-                if payload != 4 {
-                    return Err(Error::invalid("FILL size mismatch in sparse file"));
-                }
-                let mut v = [0u8; 4];
-                input.read_exact(&mut v)?;
-                let mut left = blocks * bs;
-                let block = vec![v[0]; 4];
-                let mut buf = vec![0u8; 1024 * 1024];
-                for chunk in buf.chunks_mut(4) {
-                    if chunk.len() == 4 {
-                        chunk.copy_from_slice(&block);
-                    }
-                }
-                while left > 0 {
-                    let n = left.min(buf.len() as u64) as usize;
-                    out.write_all(&buf[..n])?;
-                    left -= n as u64;
-                }
-                written += blocks * bs;
-            }
-            CHUNK_DONT_CARE => {
-                let mut left = blocks * bs;
-                let zeros = vec![0u8; 1024 * 1024];
-                while left > 0 {
-                    let n = left.min(zeros.len() as u64) as usize;
-                    out.write_all(&zeros[..n])?;
-                    left -= n as u64;
-                }
-                written += blocks * bs;
-            }
-            CHUNK_CRC32 => {
-                return Err(Error::Unsupported(
-                    "CRC32 sparse chunk validation is not implemented; refusing image".into(),
-                ));
-            }
-            _ => return Err(Error::invalid("unknown sparse chunk type in file")),
-        }
-        remaining_chunks -= 1;
-    }
-    if written != header.total_blocks as u64 * bs {
-        return Err(Error::invalid("sparse file expanded size mismatch"));
-    }
-    Ok(written)
+    Ok(overlay_files(&[src], dst)?.bytes)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -297,213 +218,178 @@ pub struct OverlaySummary {
     pub sha256: String,
 }
 
-fn absolute_compare_path(path: &Path) -> Option<std::path::PathBuf> {
-    if path.exists() {
-        return path.canonicalize().ok();
+const MAX_EXPANDED_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+
+struct StagingDir(std::path::PathBuf);
+
+impl StagingDir {
+    fn new(parent: &Path) -> Result<Self> {
+        use std::{
+            io::ErrorKind,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..64 {
+            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".mogeosh-sparse-{}-{nonce}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Error::invalid("cannot reserve staging directory"))
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path.file_name()?;
-    Some(parent.canonicalize().ok()?.join(name))
+
+    fn file(&self) -> std::path::PathBuf {
+        self.0.join("result")
+    }
 }
 
-/// Validate a sparse layer header and chunk stream without writing output.
-/// CRC32 chunks are rejected because this implementation does not guess their
-/// semantics; failing closed is safer than silently skipping a checksum.
-fn validate_layer(path: &Path, expected: Option<(u32, u32)>) -> Result<SparseHeader> {
-    let mut input = File::open(path)?;
-    let mut prefix = [0u8; 28];
-    input.read_exact(&mut prefix)?;
-    let header = parse_header_only(&prefix)?;
-    if let Some((bs, blocks)) = expected {
-        if header.block_size != bs || header.total_blocks != blocks {
-            return Err(Error::invalid("sparse layers have different geometry"));
-        }
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.file());
+        let _ = std::fs::remove_dir(&self.0);
     }
-    let bs = header.block_size as u64;
-    let total_expected = header.total_blocks as u64;
-    input.seek(SeekFrom::Start(header.file_header_size as u64))?;
-    let mut block_offset = 0u64;
-    for _ in 0..header.total_chunks {
-        let mut ch = [0u8; 12];
-        input.read_exact(&mut ch)?;
-        let kind = u16::from_le_bytes([ch[0], ch[1]]);
-        let _reserved = u16::from_le_bytes([ch[2], ch[3]]);
-        let blocks = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
-        let total = u32::from_le_bytes([ch[8], ch[9], ch[10], ch[11]]) as usize;
-        if total < 12 {
-            return Err(Error::invalid("malformed sparse chunk header"));
-        }
-        let payload = total - 12;
-        let next = block_offset
-            .checked_add(blocks)
-            .ok_or_else(|| Error::invalid("sparse block count overflow"))?;
-        if next > total_expected {
-            return Err(Error::invalid("sparse layer exceeds declared block count"));
-        }
-        match kind {
-            CHUNK_RAW => {
-                if payload as u64 != blocks * bs {
-                    return Err(Error::invalid("RAW chunk size mismatch"));
-                }
-                input.seek(SeekFrom::Current(payload as i64))?;
-            }
-            CHUNK_FILL => {
-                if payload != 4 {
-                    return Err(Error::invalid("FILL chunk size mismatch"));
-                }
-                let mut pattern = [0u8; 4];
-                input.read_exact(&mut pattern)?;
-            }
-            CHUNK_DONT_CARE => {
-                if payload != 0 {
-                    return Err(Error::invalid("DONT_CARE payload must be empty"));
-                }
-            }
-            CHUNK_CRC32 => {
-                return Err(Error::Unsupported(
-                    "CRC32 sparse chunk validation is not implemented; refusing layer".into(),
-                ));
-            }
-            _ => return Err(Error::invalid("unknown sparse chunk type")),
-        }
-        block_offset = next;
-    }
-    if block_offset != total_expected {
-        return Err(Error::invalid(
-            "sparse layer does not cover declared block count",
-        ));
-    }
-    Ok(header)
 }
 
 /// Overlay sparse layers in order without loading the expanded image into RAM.
 /// RAW and FILL chunks overwrite their block range; DONT_CARE preserves bytes
 /// already written by earlier layers (the OPPO/OnePlus super layering rule).
-/// The output is written to a temporary sibling and published only after the
-/// complete overlay succeeds; the output path may not equal an input layer.
+/// The complete result is published without replacing any destination.
+/// The destination filesystem must support hard links.
 pub fn overlay_files(layers: &[&Path], out: &Path) -> Result<OverlaySummary> {
     use sha2::{Digest, Sha256};
-    if layers.is_empty() {
+    use std::io::ErrorKind;
+    if !(1..=32).contains(&layers.len()) {
         return Err(Error::InvalidArgument(
-            "at least one sparse layer is required".into(),
+            "expected 1 to 32 sparse layers".into(),
         ));
     }
-    let out_cmp = absolute_compare_path(out);
-    let mut headers = Vec::with_capacity(layers.len());
-    let mut expected: Option<(u32, u32)> = None;
-    for layer in layers {
-        let layer_cmp = absolute_compare_path(layer);
-        if out_cmp.is_some() && out_cmp == layer_cmp {
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if out.file_name().is_none() {
+        return Err(Error::InvalidArgument(
+            "expected an output file path".into(),
+        ));
+    }
+    match std::fs::symlink_metadata(out) {
+        Ok(_) => {
             return Err(Error::Safety(
-                "output path must differ from every sparse input layer".into(),
+                "output already exists; choose a fresh path".into(),
+            ))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut inputs = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let mut input = File::open(layer)?;
+        if !input.metadata()?.is_file() {
+            return Err(Error::invalid("sparse input is not a regular file"));
+        }
+        let mut prefix = [0u8; 28];
+        input.read_exact(&mut prefix)?;
+        let header = parse_header_only(&prefix)?;
+        if header.checksum != 0 {
+            return Err(Error::Unsupported(
+                "sparse header checksum verification is not implemented".into(),
             ));
         }
-        let h = validate_layer(layer, expected)?;
-        if expected.is_none() {
-            expected = Some((h.block_size, h.total_blocks));
-        }
-        headers.push(h);
+        inputs.push((input, header));
     }
-    let (expected_bs, expected_blocks) = expected.unwrap();
-    let tmp = out.with_file_name(format!(
-        ".{}.{}.tmp",
-        out.file_name().and_then(|n| n.to_str()).unwrap_or("sparse"),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&tmp);
-    let result = (|| -> Result<String> {
-        let mut output = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .read(true)
-            .open(&tmp)?;
-        output.set_len(expected_blocks as u64 * expected_bs as u64)?;
-        for (layer, header) in layers.iter().zip(headers.iter()) {
-            let mut input = File::open(layer)?;
-            input.seek(SeekFrom::Start(header.file_header_size as u64))?;
-            let bs = header.block_size as u64;
-            let mut block_offset = 0u64;
-            for _ in 0..header.total_chunks {
-                let mut ch = [0u8; 12];
-                input.read_exact(&mut ch)?;
-                let kind = u16::from_le_bytes([ch[0], ch[1]]);
-                let _reserved = u16::from_le_bytes([ch[2], ch[3]]);
-                let blocks = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
-                let total = u32::from_le_bytes([ch[8], ch[9], ch[10], ch[11]]) as usize;
-                if total < 12 {
-                    return Err(Error::invalid("malformed sparse chunk header"));
-                }
-                let payload = total - 12;
-                let next = block_offset
-                    .checked_add(blocks)
-                    .ok_or_else(|| Error::invalid("sparse block count overflow"))?;
-                if next > expected_blocks as u64 {
-                    return Err(Error::invalid("sparse layer exceeds output block count"));
-                }
-                match kind {
-                    CHUNK_RAW => {
-                        if payload as u64 != blocks * bs {
-                            return Err(Error::invalid("RAW chunk size mismatch"));
-                        }
-                        output.seek(SeekFrom::Start(block_offset * bs))?;
-                        copy_exact(&mut input, &mut output, payload)?;
-                    }
-                    CHUNK_FILL => {
-                        if payload != 4 {
-                            return Err(Error::invalid("FILL chunk size mismatch"));
-                        }
-                        let mut pattern = [0u8; 4];
-                        input.read_exact(&mut pattern)?;
-                        output.seek(SeekFrom::Start(block_offset * bs))?;
-                        write_fill(&mut output, pattern, blocks * bs)?;
-                    }
-                    CHUNK_DONT_CARE => {}
-                    CHUNK_CRC32 => {
-                        return Err(Error::Unsupported(
-                            "CRC32 sparse chunk validation is not implemented; refusing layer"
-                                .into(),
-                        ));
-                    }
-                    _ => return Err(Error::invalid("unknown sparse chunk type")),
-                }
-                block_offset = next;
-            }
-            if block_offset != expected_blocks as u64 {
-                return Err(Error::invalid(
-                    "sparse layer does not cover declared block count",
-                ));
-            }
-        }
-        let mut hasher = Sha256::new();
-        output.seek(SeekFrom::Start(0))?;
-        let mut buf = vec![0u8; 1024 * 1024];
-        loop {
-            let n = output.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        Ok(hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect())
-    })();
-    let sha256 = match result {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    };
-    if out.exists() {
-        std::fs::remove_file(out)?;
+    let expected_bs = inputs[0].1.block_size;
+    let expected_blocks = inputs[0].1.total_blocks;
+    let bytes = u64::from(expected_bs) * u64::from(expected_blocks);
+    if bytes == 0 || bytes > MAX_EXPANDED_BYTES {
+        return Err(Error::invalid(
+            "sparse output must be greater than zero and at most 256 GiB",
+        ));
     }
-    std::fs::rename(&tmp, out)?;
+    if inputs
+        .iter()
+        .any(|(_, h)| h.block_size != expected_bs || h.total_blocks != expected_blocks)
+    {
+        return Err(Error::invalid("sparse layers have different geometry"));
+    }
+    let pending = StagingDir::new(parent)?;
+    let staged = pending.file();
+    let mut output = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .read(true)
+        .open(&staged)?;
+    output.set_len(bytes)?;
+    let mut buf = vec![0; 256 * 1024];
+    for (input, header) in &mut inputs {
+        let bs = header.block_size as u64;
+        let mut block_offset = 0u64;
+        for _ in 0..header.total_chunks {
+            let mut ch = [0u8; 12];
+            input.read_exact(&mut ch)?;
+            let kind = u16::from_le_bytes([ch[0], ch[1]]);
+            let _reserved = u16::from_le_bytes([ch[2], ch[3]]);
+            let blocks = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
+            let total = u32::from_le_bytes([ch[8], ch[9], ch[10], ch[11]]) as usize;
+            if total < 12 {
+                return Err(Error::invalid("malformed sparse chunk header"));
+            }
+            let payload = total - 12;
+            let next = block_offset
+                .checked_add(blocks)
+                .ok_or_else(|| Error::invalid("sparse block count overflow"))?;
+            if next > expected_blocks as u64 {
+                return Err(Error::invalid("sparse layer exceeds output block count"));
+            }
+            match kind {
+                CHUNK_RAW => {
+                    if payload as u64 != blocks * bs {
+                        return Err(Error::invalid("RAW chunk size mismatch"));
+                    }
+                    output.seek(SeekFrom::Start(block_offset * bs))?;
+                    copy_exact(input, &mut output, payload, &mut buf)?;
+                }
+                CHUNK_FILL => {
+                    if payload != 4 {
+                        return Err(Error::invalid("FILL chunk size mismatch"));
+                    }
+                    let mut pattern = [0u8; 4];
+                    input.read_exact(&mut pattern)?;
+                    output.seek(SeekFrom::Start(block_offset * bs))?;
+                    write_fill(&mut output, pattern, blocks * bs)?;
+                }
+                CHUNK_DONT_CARE if payload == 0 => {}
+                CHUNK_CRC32 => {
+                    return Err(Error::Unsupported(
+                        "CRC32 sparse chunk validation is not implemented; refusing layer".into(),
+                    ));
+                }
+                _ => return Err(Error::invalid("unknown sparse chunk type")),
+            }
+            block_offset = next;
+        }
+        if block_offset != expected_blocks as u64 || input.read(&mut [0u8; 1])? != 0 {
+            return Err(Error::invalid(
+                "sparse stream length does not match the header",
+            ));
+        }
+    }
+    let mut hasher = Sha256::new();
+    output.seek(SeekFrom::Start(0))?;
+    loop {
+        let n = output.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let sha256 = format!("{:x}", hasher.finalize());
+    output.sync_all()?;
+    drop(output);
+    // Creating a hard link, unlike rename, cannot overwrite an existing path.
+    std::fs::hard_link(&staged, out)?;
     Ok(OverlaySummary {
         layers: layers.len(),
         block_size: expected_bs,
@@ -513,8 +399,7 @@ pub fn overlay_files(layers: &[&Path], out: &Path) -> Result<OverlaySummary> {
     })
 }
 
-fn copy_exact(input: &mut File, output: &mut File, mut left: usize) -> Result<()> {
-    let mut buf = vec![0u8; 1024 * 256];
+fn copy_exact(input: &mut File, output: &mut File, mut left: usize, buf: &mut [u8]) -> Result<()> {
     while left > 0 {
         let n = left.min(buf.len());
         input.read_exact(&mut buf[..n])?;
@@ -551,9 +436,11 @@ fn parse_header_only(data: &[u8]) -> Result<SparseHeader> {
         total_chunks: le_u32(data, 20),
         checksum: le_u32(data, 24),
     };
-    if header.file_header_size != 28
+    if header.major_version != 1
+        || header.file_header_size != 28
         || header.chunk_header_size != 12
-        || header.block_size == 0
+        || header.block_size < 4
+        || !header.block_size.is_power_of_two()
         || header.total_chunks > MAX_CHUNKS
     {
         return Err(Error::invalid("invalid sparse header fields"));
@@ -652,6 +539,50 @@ mod tests {
         assert_eq!(&raw[12..16], &[0, 0, 0, 0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn file_exports_preserve_existing_destinations() {
+        let dir =
+            std::env::temp_dir().join(format!("mogeosh-sparse-existing-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("source.img");
+        let output = dir.join("archive.raw");
+        let data = layer(b"new!", None, 0, 4);
+        std::fs::write(&input, &data).unwrap();
+        for merge in [true, false] {
+            std::fs::write(&output, b"keep me").unwrap();
+            let result = if merge {
+                overlay_files(&[&input], &output).map(|_| ())
+            } else {
+                expand_file(&input, &output).map(|_| ())
+            };
+            assert!(result.is_err(), "existing destination must be refused");
+            assert_eq!(std::fs::read(&output).unwrap(), b"keep me");
+        }
+        assert_eq!(std::fs::read(&input).unwrap(), data);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn file_exports_do_not_publish_trailing_or_truncated_inputs() {
+        let dir =
+            std::env::temp_dir().join(format!("mogeosh-sparse-incomplete-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("source.img");
+        let output = dir.join("result.raw");
+        let original = layer(b"data", None, 0, 4);
+        let mut trailing = original.clone();
+        trailing.push(1);
+        let mut truncated = original;
+        truncated.pop();
+        for invalid in [trailing, truncated] {
+            std::fs::write(&input, invalid).unwrap();
+            assert!(overlay_files(&[&input], &output).is_err());
+            assert!(!output.exists());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn refuses_same_output_path_and_crc_chunks() {
         let dir =

@@ -2,7 +2,7 @@
 
 ## Scope and trust boundaries
 
-This repository provides artifact inspection, plan validation, safety-policy primitives, simulation, and a local read-only UI. The Rust CLI in v0.0.2 does not perform device writes. A successful parse or plan validation is not authorization, compatibility proof, or a guarantee of safe recovery.
+This repository provides artifact inspection, plan validation, safety-policy primitives, simulation, and a local read-only UI. The Rust CLI in v0.0.3 does not perform device writes. A successful parse or plan validation is not authorization, compatibility proof, or a guarantee of safe recovery.
 
 ## Components
 
@@ -18,13 +18,13 @@ This repository provides artifact inspection, plan validation, safety-policy pri
 3. Core returns structured results/errors; CLI renders text or JSON.
 4. `simulate` executes only an in-memory scenario. `gui` presents local read-only information.
 
-There is no v0.0.2 Rust transport path that sends writes to a device. Do not infer one from protocol parsers, safety-plan representations, or reference helpers.
+The host inventory uses an OS metadata query and returns counts only. The core frame reader depends on a receive-only interface; it is exercised with a scripted mock, not bound to USB or COM. There is no v0.0.3 Rust transport path that sends writes to a device. Do not infer one from protocol parsers, safety-plan representations, or reference helpers.
 
 ## Safety gates
 
 Plans are deny-by-default/read-only unless their policy inputs satisfy validation. Generic policy rejects protected unique/NV/calibration and factory partitions; known device/profile, geometry, target/range, integrity metadata, and backup evidence are relevant checks. These are software checks, not hardware-enforced gates. Policy coverage can be incomplete, names can vary, and no validation can establish OEM authorization or image provenance by itself.
 
-Any future write feature must be a separately reviewed change with explicit user consent, verified target binding, independent enforcement of protected-partition rules, backup and integrity workflow, failure/rollback design, authorization compliance, tests, and documented supported-device scope. No such feature is included in v0.0.2.
+Any future write feature must be a separately reviewed change with explicit user consent, verified target binding, independent enforcement of protected-partition rules, backup and integrity workflow, failure/rollback design, authorization compliance, tests, and documented supported-device scope. No such feature is included in v0.0.3.
 
 ## Build and verification
 
